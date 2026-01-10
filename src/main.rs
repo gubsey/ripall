@@ -1,27 +1,15 @@
 use std::{
-    cell::OnceCell,
-    collections::HashSet,
     fmt::{Debug, Display},
-    io::{BufRead, BufReader, Read, stdout},
-    ops::Not,
-    os::unix::process::CommandExt,
+    fs,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Command,
     str::FromStr,
-    sync::{LazyLock, mpsc},
-    thread,
-    time::Duration,
+    sync::LazyLock,
 };
 
 use clap::Parser;
-use crossterm::{
-    cursor::{self, MoveToNextLine, MoveToPreviousLine, MoveUp},
-    execute,
-    style::Print,
-};
 use regex::Regex;
 use serde::Deserialize;
-use tap::Pipe;
 
 #[derive(Debug, Parser)]
 struct CliArgs {
@@ -98,67 +86,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scan = HandBrakeScan::scan(&cli_args.input);
     let len = scan.titles.len();
 
-    let (tx, rx) = mpsc::channel();
-
     let input = cli_args.input.as_str();
     let output_folder = cli_args.output_folder.as_str();
 
-    thread::scope(|scope| {
-        let tx = tx;
-        for title in scan.titles {
-            let tx = tx.clone();
-            scope.spawn(move || {
-                let cmd = Command::new("HandBrakeCLI")
-                    .arg("--json")
-                    .args(["-i", input])
-                    .args(["-e", "svt_av1"])
-                    .args(["-E", "opus"])
-                    .arg("-o")
-                    .arg(format!("{}/{}.mp4", output_folder, title.title))
-                    .stderr(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .spawn()
-                    .unwrap();
+    if !matches!(fs::exists(output_folder), Ok(true)) {
+        std::fs::create_dir(output_folder).unwrap();
+    }
 
-                let readr = BufReader::new(cmd.stdout.unwrap());
-                let mut json = String::new();
-                for line in readr.lines() {
-                    let line = line.unwrap();
-                    match line.trim_end() {
-                        "Progress: {" => json = "{".to_string(),
-                        "}" if json.is_empty().not() => {
-                            json += "}";
-                            tx.send((
-                                title.index,
-                                serde_json::from_str::<Progress>(&json).unwrap(),
-                            ))
-                            .unwrap();
-                        }
-                        x if json.is_empty().not() => json += x,
-                        _ => {}
-                    }
-                }
-            });
-        }
-
-        for _ in 0..len {
-            println!()
-        }
-
-        while let Ok(t) = rx.recv() {
-            dbg!(t);
-            /*
-            let m = len - i;
-            execute!(
-                stdout(),
-                MoveToPreviousLine(m as u16),
-                Print(format!("{t}\t{p}%")),
-                MoveToNextLine(m as u16)
-            )
-            .unwrap();
-            */
-        }
-    });
+    for title in scan.titles.into_iter() {
+        let mut cmd = Command::new("HandBrakeCLI");
+        let cmd = cmd
+            .arg("--json")
+            .args(["-i", input])
+            .args(["-e", "svt_av1"])
+            .args(["-E", "opus"])
+            .arg("-o")
+            .arg(format!("{}/{}.mp4", output_folder, title.title));
+        let cmd_txt = format!(
+            "{} {}",
+            cmd.get_program().to_str().unwrap(),
+            cmd.get_args()
+                .map(|s| s.to_str().unwrap().to_string())
+                .fold(String::new(), |acc, s| format!("{acc} {s}"))
+        );
+        cmd.status()
+            .expect(format!("Error in command: {cmd_txt}").as_str());
+    }
 
     Ok(())
 }
